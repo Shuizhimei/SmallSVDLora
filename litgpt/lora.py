@@ -103,8 +103,9 @@ class LoRALinear(LoRALayer):
 
         This class has three weight matrices:
             1. Pretrained weights are stored as `self.linear.weight`
-            2. LoRA A matrix as `self.lora_A`
-            3. LoRA B matrix as `self.lora_B`
+            2. LoRA U matrix as `self.lora_U`
+            3. LoRA S matrix as `self.lora_S`
+            4. LoRA Vt matrix as `self.lora_Vt`
         Only LoRA's A and B matrices are updated, pretrained weights stay frozen.
 
         Args:
@@ -122,28 +123,40 @@ class LoRALinear(LoRALayer):
 
         # Actual trainable parameters
         if r > 0:
-            self.lora_A = nn.Parameter(torch.empty((r, in_features)))
-            self.lora_B = nn.Parameter(torch.empty((out_features, r)))
+            self.lora_U = nn.Parameter(torch.zeros((r, in_features)))
+            self.lora_S = nn.Parameter(torch.zeros((r, r)))
+            self.lora_Vt = nn.Parameter(torch.zeros((out_features, r)))
             self.scaling = self.lora_alpha / self.r
             self.reset_parameters()
 
     def reset_parameters(self) -> None:
         """Reset all the weights, even including pretrained ones."""
-        if hasattr(self, "lora_A"):
-            # initialize A the same way as the default for nn.Linear and B to zero
-            # Wondering why 'a' is equal to math.sqrt(5)?: https://github.com/pytorch/pytorch/issues/15314
-            nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
-            nn.init.zeros_(self.lora_B)
+        # initialize lora_U, lora_S, lora_Vt using part with small r eigenvalues 
+        if hasattr(self, "lora_U"):
+            with torch.no_grad():
+                import bitsandbytes as bnb
+                weight = self.linear.weight
+                if hasattr(weight, 'quant_state'):
+                    weight_data = bnb.functional.dequantize_4bit(weight.data, weight.quant_state)
+                else:
+                    weight_data = weight.data # (out_features, in_features)
+                U, S, Vt = torch.linalg.svd(weight_data.to(torch.float32), full_matrices = False) #(out_features, k) (k, k) (k, in_features)                
+                Vt2 = U[:,-self.r:]# (out_features, r)
+                S2 = torch.diag(S)[-self.r:,-self.r:] # (r, r)
+                U2 = Vt[-self.r:,:]# (r, in_features)
+                self.lora_U[:U2.shape[0],:U2.shape[1]].copy_(U2.to(weight.dtype)) # (r, in_features)
+                self.lora_S[:S2.shape[0],:S2.shape[1]].copy_(S2.to(weight.dtype)) # (r,r)
+                self.lora_Vt.copy_(Vt2[:self.lora_Vt.shape[0],:self.lora_Vt.shape[1]].to(weight.dtype)) # (out_features, r)
 
-    def get_lora_AB(self) -> torch.Tensor:
-        """Return merged lora_A and lora_B matrices with the same shape as the pretrained weights."""
-        return (self.lora_B @ self.lora_A) * self.scaling
+    def get_lora_SVD(self) -> torch.Tensor:
+        """Return merged lora_U, lora_S and lora_Vt matrices with the same shape as the pretrained weights."""
+        return (self.lora_Vt @ self.lora_S @ self.lora_U) * self.scaling # get (out_features, in_features)
 
     def merge(self) -> None:
         """Merges the LoRA weights into the full-rank weights (W = W + delta_W)."""
         if self.r > 0 and not self.merged:
             pretrained_dtype = self.linear.weight.data.dtype
-            lora_data = self.get_lora_AB()
+            lora_data = self.get_lora_SVD()
             # if only the pretrained are in quantized form - dequantize, sum with LoRA and quantize the result
             if pretrained_dtype == torch.uint8:
                 import bitsandbytes as bnb
@@ -165,10 +178,11 @@ class LoRALinear(LoRALayer):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # if weights are merged or rank is less or equal to zero (LoRA is disabled) - it's only a regular nn.Linear forward pass;
         # otherwise in addition do the forward pass with LoRA weights and add it's output to the output from pretrained weights
-        pretrained = self.linear(x)
+        pretrained = self.linear(x) # (batch, in_features) @ (in_features, out_features)
         if self.r == 0 or self.merged:
             return pretrained
-        lora = (self.lora_dropout(x) @ self.lora_A.transpose(0, 1) @ self.lora_B.transpose(0, 1)) * self.scaling
+        # (batch, in_features) @ (in_features, r) @ (r, r) @ (r, out_features) 
+        lora = (self.lora_dropout(x) @ self.lora_U.transpose(0, 1) @ self.lora_S @ self.lora_Vt.transpose(0, 1)) * self.scaling
         return pretrained + lora
 
 
@@ -193,9 +207,10 @@ class LoRAQKVLinear(LoRALinear):
 
         This class has three weight matrices:
             1. Pretrained weights are stored as `self.linear.weight`
-            2. LoRA A matrix as `self.lora_A`
-            3. LoRA B matrix as `self.lora_B`
-        Only LoRA's A and B matrices are updated, pretrained weights stay frozen.
+            2. LoRA U2 matrix as `self.lora_U`
+            3. LoRA S2 matrix as `self.lora_S`
+            4. LoRA Vt2 matrix as `self.lora_Vt`
+        Only LoRA's U, S and Vt matrices are updated, pretrained weights stay frozen.
 
         Args:
             in_features: number of input features of the pretrained weights
@@ -229,7 +244,8 @@ class LoRAQKVLinear(LoRALinear):
         # ⚬ r: 2
         # ⚬ enable_lora: [True, False, True]
         if r > 0 and any(enable_lora):
-            self.lora_A = nn.Parameter(torch.empty((r * sum(enable_lora), in_features)))  # (4, 128)
+            self.lora_U = nn.Parameter(torch.empty((r*sum(enable_lora), in_features)))  # (16, 4096)
+            self.lora_S = nn.Parameter(torch.zeros((r*sum(enable_lora), r))) # (16, 8)
             enable_q, enable_k, enable_v = enable_lora
             # qkv_shapes will be used to split a tensor with weights correctly
             qkv_shapes = (
@@ -240,13 +256,15 @@ class LoRAQKVLinear(LoRALinear):
                 head_size * n_query_groups * enable_v,
             )
             self.qkv_shapes = [s for s in qkv_shapes if s]
-            self.lora_B = nn.Parameter(torch.empty(sum(self.qkv_shapes), r))  # (256, 2))
+            self.lora_Vt = nn.Parameter(torch.empty(sum(self.qkv_shapes), r))  # (256, 2))
             # Notes about shapes above
-            # - self.lora_A has shape (4, 128): 4 because rank is 2 and LoRA is applied only to two matrices;
+            # - self.lora_U has shape (4, 128): 4 because rank is 2 and LoRA is applied only to two matrices;
             # 128 is the input size of the x (embedding size). (4, 128) and not (128, 4) because later on in
             # F.linear function weights are automatically transposed. In addition conv1d requires channels to
             # be before seq length
-            # - self.lora_B has shape (256, 2): 256 because LoRA is applied only to two matrices, so the output is
+            # - self.lora_S has shape (4, 2): 4 because rank is 2 and LoRA is applied only to two matrices;
+            # 2 tells to have two channels per group for group convolution
+            # - self.lora_Vt has shape (256, 2): 256 because LoRA is applied only to two matrices, so the output is
             # 128*2; 2 tells to have two channels per group for group convolution
 
             # Scaling:
@@ -370,22 +388,26 @@ class LoRAQKVLinear(LoRALinear):
 
         input_splitted = input.chunk(sum(self.enable_lora), dim=1)  # N * (B, C // N, T)
         weight_splitted = weight.split(self.qkv_shapes)  # N * (C_output', r, 1)
+        if weight.shape[0] == sum(self.enable_lora) * self.r: #处理U, S卷积
+            weight_splitted = weight.split(self.r)  # N * (C_output', r, 1)
+        elif weight.shape[0] == sum(self.qkv_shapes): #处理US, Vt卷积
+            weight_splitted = weight.split(self.qkv_shapes)  # N * (C_output', r, 1)
         return torch.cat(
             [F.conv1d(a, b) for a, b in zip(input_splitted, weight_splitted)], dim=1  # (B, C_output', T)
         )  # (B, C_output, T)
 
-    def get_lora_AB(self) -> torch.Tensor:
+    def get_lora_SVD(self) -> torch.Tensor:
         """Return merged lora_A and lora_B matrices with the same shape as the pretrained weights."""
-        # Let's assume that:
-        # ⚬ self.linear.weight.data: (384, 128) or (3 * embedding_size, embedding_size)
-        # ⚬ self.lora_A.data: (4, 128)
-        # ⚬ self.lora_B.data: (256, 2)
+        lora_temp = self.conv1d(
+            self.lora_U.data.unsqueeze(0),  # (16, 4096) -> (1, 16, 4096)
+            self.lora_S.data.unsqueeze(-1),  # (16, 8) -> (16, 8, 1)
+        ) # @ -> (1, 16, 4096)
         lora = self.conv1d(
-            self.lora_A.data.unsqueeze(0),  # (4, 128) -> (1, 4, 128)
-            self.lora_B.data.unsqueeze(-1),  # (256, 2) -> (256, 2, 1)
+            lora_temp,  # (1, 16, 4096)
+            self.lora_Vt.data.unsqueeze(-1),  # (5120, 8) -> (5120, 8, 1)
         ).squeeze(
             0
-        )  # (1, 4, 128) @ (256, 2, 1) -> (1, 256, 128) -> (256, 128)
+        )  # (1, 16, 4096) @ (5120, 8, 1) -> (1, 5120, 4096) -> (5120, 4096)
         return self.zero_pad(lora * self.scaling)  # (256, 128) after zero_pad (384, 128)
 
     def merge(self) -> None:
@@ -417,19 +439,22 @@ class LoRAQKVLinear(LoRALinear):
         pretrained = self.linear(x)
         if self.r == 0 or not any(self.enable_lora) or self.merged:
             return pretrained
-        after_A = F.linear(self.lora_dropout(x), self.lora_A)  # (64, 64, 128) @ (4, 128) -> (64, 64, 4)
+        after_U = F.linear(self.lora_dropout(x), self.lora_U)  # (2, T, 4096) @ (16, 4096) -> (2, T, 16)
         # For F.conv1d:
         # ⚬ input: input tensor of shape (mini-batch, in_channels, iW)
         # ⚬ weight: filters of shape (out_channels, in_channels/groups, kW)
-        after_B = self.conv1d(
-            after_A.transpose(-2, -1),  # (64, 64, 4) -> (64, 4, 64)
-            self.lora_B.unsqueeze(-1),  # (256, 2) -> (256, 2, 1)
+        after_S = self.conv1d(
+            after_U.transpose(-2, -1),  # (2, T, 16) -> (2, 16, T)
+            self.lora_S.unsqueeze(-1),  # (16, 8) -> (16, 8, 1)
+        )  # (2, 16, T) @ (16, 8, 1) -> (2, 16, T)
+        after_Vt = self.conv1d(
+            after_S,  # (2, 16, T)
+            self.lora_Vt.unsqueeze(-1),  # (5120, 8) -> (5120, 8, 1)
         ).transpose(
             -2, -1
-        )  # (64, 4, 64) @ (256, 2, 1) -> (64, 256, 64) -> (64, 64, 256)
-        lora = self.zero_pad(after_B) * self.scaling  # (64, 64, 256) after zero_pad (64, 64, 384)
+        )  # (2, 16, T) @ (5120, 8, 1) -> (2, 5120, T) -> (2, T, 5120)
+        lora = self.zero_pad(after_Vt) * self.scaling  # (2, T, 5120) after zero_pad (2, T, 6144)
         return pretrained + lora
-
 
 def mark_only_lora_as_trainable(model: nn.Module, bias: str = "none") -> None:
     """Freeze all modules except LoRA's and depending on 'bias' value unfreezes bias weights.

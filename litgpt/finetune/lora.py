@@ -39,13 +39,13 @@ from litgpt.utils import (
 
 
 def setup(
-    checkpoint_dir: Path = Path("checkpoints/stabilityai/stablelm-base-alpha-3b"),
-    out_dir: Path = Path("out/finetune/lora"),
+    checkpoint_dir: Path = Path("models/checkpoints/microsoft/phi-2"),
+    out_dir: Path = Path("out/finetune/small_svd_r8_alpaka_1e_lrv1"),
     precision: Optional[str] = None,
     quantize: Optional[Literal["bnb.nf4", "bnb.nf4-dq", "bnb.fp4", "bnb.fp4-dq", "bnb.int8-training"]] = None,
     devices: Union[int, str] = 1,
     lora_r: int = 8,
-    lora_alpha: int = 16,
+    lora_alpha: int = 8,
     lora_dropout: float = 0.05,
     lora_query: bool = True,
     lora_key: bool = False,
@@ -57,10 +57,10 @@ def setup(
     train: TrainArgs = TrainArgs(
         save_interval=1000,
         log_interval=1,
-        global_batch_size=16,
+        global_batch_size=64,
         micro_batch_size=1,
         lr_warmup_steps=100,
-        epochs=5,
+        epochs=1,
         learning_rate=3e-4,
         max_seq_length=None,
     ),
